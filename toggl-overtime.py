@@ -13,28 +13,52 @@ TOGGL_API_BASE = "https://api.track.toggl.com"
 MAX_RANGE_DAYS = 365
 
 
-def fetch_user(auth):
-    response = requests.get(f"{TOGGL_API_BASE}/api/v9/me", auth=auth, timeout=30)
+def iter_date_chunks(start_date, end_date):
+    chunk_start = start_date
+    while chunk_start <= end_date:
+        chunk_end = min(chunk_start + timedelta(days=MAX_RANGE_DAYS - 1), end_date)
+        yield chunk_start, chunk_end
+        chunk_start = chunk_end + timedelta(days=1)
+
+
+def fetch_user(session):
+    response = session.get(f"{TOGGL_API_BASE}/api/v9/me", timeout=30)
     response.raise_for_status()
     return response.json()
 
 
-def fetch_entries(auth, workspace_id, start_date, end_date, user_id):
-    url = f"{TOGGL_API_BASE}/reports/api/v3/workspace/{workspace_id}/search/time_entries"
-    entries = []
-    seen_ids = set()
+def fetch_total_hours(session, workspace_id, start_date, end_date, user_id):
+    url = f"{TOGGL_API_BASE}/reports/api/v3/workspace/{workspace_id}/search/time_entries/totals"
+    total_seconds = 0
 
-    chunk_start = start_date
-    while chunk_start <= end_date:
-        chunk_end = min(chunk_start + timedelta(days=MAX_RANGE_DAYS - 1), end_date)
+    for chunk_start, chunk_end in iter_date_chunks(start_date, end_date):
         payload = {
             "start_date": chunk_start.isoformat(),
             "end_date": chunk_end.isoformat(),
             "user_ids": [user_id],
         }
+        response = session.post(url, json=payload, timeout=30)
+        response.raise_for_status()
+        total_seconds += (response.json() or {}).get("seconds") or 0
+
+    return total_seconds / 3600
+
+
+def fetch_entries(session, workspace_id, start_date, end_date, user_id):
+    url = f"{TOGGL_API_BASE}/reports/api/v3/workspace/{workspace_id}/search/time_entries"
+    entries = []
+    seen_ids = set()
+
+    for chunk_start, chunk_end in iter_date_chunks(start_date, end_date):
+        payload = {
+            "start_date": chunk_start.isoformat(),
+            "end_date": chunk_end.isoformat(),
+            "user_ids": [user_id],
+            "grouped": True,
+        }
 
         while True:
-            response = requests.post(url, auth=auth, json=payload, timeout=30)
+            response = session.post(url, json=payload, timeout=30)
             response.raise_for_status()
 
             for group in response.json() or []:
@@ -54,8 +78,6 @@ def fetch_entries(auth, workspace_id, start_date, end_date, user_id):
             if next_row_number <= payload.get("first_row_number", 0):
                 break
             payload["first_row_number"] = next_row_number
-
-        chunk_start = chunk_end + timedelta(days=1)
 
     return entries
 
@@ -157,16 +179,6 @@ def parse_date(value):
 
 
 def main():
-    load_dotenv()
-
-    api_token = os.getenv("TOGGL_API_TOKEN")
-    if not api_token:
-        print(
-            "Error: TOGGL_API_TOKEN not found in environment or .env",
-            file=sys.stderr,
-        )
-        sys.exit(1)
-
     parser = argparse.ArgumentParser(
         description="Calculate Toggl overtime over a given period."
     )
@@ -202,16 +214,41 @@ def main():
     if args.weekly_hours < 0:
         parser.error("--weekly-hours must be non-negative.")
 
-    auth = (api_token, "api_token")
+    load_dotenv()
+
+    api_token = os.getenv("TOGGL_API_TOKEN")
+    if not api_token:
+        print(
+            "Error: TOGGL_API_TOKEN not found in environment or .env",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
+    expected_by_week = expected_hours_by_week(args.start, args.end, args.weekly_hours)
 
     try:
-        user = fetch_user(auth)
-        workspace_id = (
-            args.workspace
-            if args.workspace is not None
-            else user["default_workspace_id"]
-        )
-        entries = fetch_entries(auth, workspace_id, args.start, args.end, user["id"])
+        with requests.Session() as session:
+            session.auth = (api_token, "api_token")
+            user = fetch_user(session)
+            workspace_id = (
+                args.workspace
+                if args.workspace is not None
+                else user["default_workspace_id"]
+            )
+            if args.summary:
+                total_worked = fetch_total_hours(
+                    session, workspace_id, args.start, args.end, user["id"]
+                )
+                total_expected = sum(expected_by_week.values())
+                breakdown = []
+            else:
+                entries = fetch_entries(
+                    session, workspace_id, args.start, args.end, user["id"]
+                )
+                worked_by_week = group_by_week(entries)
+                breakdown, total_worked, total_expected = calculate_overtime(
+                    worked_by_week, expected_by_week
+                )
     except requests.HTTPError as exc:
         print(
             f"Toggl API error ({exc.response.status_code}): {exc.response.text}",
@@ -222,11 +259,6 @@ def main():
         print(f"Request failed: {exc}", file=sys.stderr)
         sys.exit(1)
 
-    worked_by_week = group_by_week(entries)
-    expected_by_week = expected_hours_by_week(args.start, args.end, args.weekly_hours)
-    breakdown, total_worked, total_expected = calculate_overtime(
-        worked_by_week, expected_by_week
-    )
     print_report(
         breakdown,
         total_worked,
